@@ -71,8 +71,15 @@ what threshold, which is the one thing this repository exists to produce.
 
 - **no recorded row was modified** — every row's hash recomputes from its content
 - **no row was removed from the middle** — each `prev_hash` matches its predecessor
-- **no line is corrupted** — every line parses, and the line number is named if one does not
+- **no line is corrupted** — every line parses *and* is a row, and the line
+  number is named if one is not. Valid JSON of the wrong shape (`[]`, a bare
+  string, a number) is corruption too, and is reported as such rather than
+  reaching a `.get()` somewhere downstream.
 - **the final row is not half-written**
+
+A check that cannot answer says so. `verify()` returns any unexpected fault as a
+finding rather than an empty list, because an empty list is how this API says
+*clean*.
 
 and every record still matches the declared contract.
 
@@ -150,7 +157,7 @@ and again at 420 and requires the two to be identical.
 | `cura_frame/governance/schema.py` | a small JSON Schema subset, so there is no new dependency |
 | `cura_frame/governance/sink.py` | shapes an `EvaluationResult` into a record |
 | `cura_frame/core.py` | `+26 / −4` — `_commit_evaluation()` and its three call sites |
-| `tests/test_governance.py` | 24 controls: the three rules, the diagnostic, the chain, the contract, concurrency |
+| `tests/test_governance.py` | 32 controls: the three rules, the diagnostic, the chain, the contract, concurrency |
 | `.curaframe/verdicts.schema.json` | the contract; tracked |
 | `.curaframe/verdicts.jsonl` | the ledger; gitignored |
 
@@ -198,3 +205,10 @@ that re-read the whole file, concurrent appends that forked the chain, a file
 lock that gave up after ten seconds inside a worker thread, and performance
 criteria that measured the machine rather than the code. Each is noted at the
 code it applies to, and each has a test that fails without the fix.
+
+Review of the pull request that added this found two more, and they are the
+same family: a line that parses but is not an object raised `AttributeError`
+out of `validate()`, which `verify()` then converted into `[]` — structural
+corruption reported as a clean ledger; and a file missing its final newline was
+appended to without a separator, putting two rows on one line and destroying
+both. Fixed at the root, with controls that fail without the fix.
