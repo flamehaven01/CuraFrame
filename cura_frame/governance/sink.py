@@ -209,7 +209,14 @@ def record(result: Any, constraints: Iterable[Any] = ()) -> Optional[dict[str, A
 
 
 def verify(root: Optional[Path] = None) -> list[str]:
-    """Check the chain and re-check every record against the declared contract."""
+    """Check the chain and re-check every record against the declared contract.
+
+    Rule 2 does not reach here. It exists so a recording fault cannot break a
+    therapeutic evaluation, and this function is not on that path -- it is the
+    check itself. Degrading to silence here returned `[]`, which the public API
+    defines as *clean*, so any unforeseen fault was reported as a successful
+    verification. A checker that cannot answer must say so.
+    """
     target = Path(root) if root else _root()
     if target is None:
         return []
@@ -217,6 +224,7 @@ def verify(root: Optional[Path] = None) -> list[str]:
         from . import ledger
 
         return ledger.validate(target)
-    except Exception as exc:  # noqa: BLE001 - rule 2
-        _state["last_error"] = f"{type(exc).__name__}: {exc}"
-        return []
+    except Exception as exc:  # noqa: BLE001 - reported, not swallowed
+        finding = f"the verdict ledger could not be checked ({type(exc).__name__}: {exc})"
+        _state["last_error"] = finding
+        return [finding]

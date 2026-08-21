@@ -141,6 +141,12 @@ def read(root: Path | str) -> list[dict[str, Any]]:
 
     Raising is what makes corruption reachable by every caller at once, rather
     than each having to remember to look.
+
+    Parsing is not enough. `[]` is valid JSON and is not a row, and every check
+    downstream reaches for `.get()` -- so an unchecked line of that shape raised
+    `AttributeError` out of `validate()`, where it became a traceback in the CLI
+    and an empty finding list in `sink.verify()`, which is how a clean ledger is
+    reported. The type is checked here, once, for the same reason the parse is.
     """
     path = ledger_path(root)
     if not path.is_file():
@@ -151,12 +157,19 @@ def read(root: Path | str) -> list[dict[str, Any]]:
         if not line:
             continue
         try:
-            rows.append(json.loads(line))
+            row = json.loads(line)
         except json.JSONDecodeError as exc:
             raise LedgerError(
                 f"verdict ledger line {number} is not valid JSON ({exc.msg}); "
                 f"the file has been edited or truncated after it was written"
             ) from exc
+        if not isinstance(row, dict):
+            raise LedgerError(
+                f"verdict ledger line {number} parses but is not a ledger row "
+                f"(found {type(row).__name__}, expected an object); "
+                f"the file has been edited after it was written"
+            )
+        rows.append(row)
     return rows
 
 
@@ -234,44 +247,57 @@ def _unlock(handle) -> None:
 # ── writing ──────────────────────────────────────────────────────────────────
 
 
-def _tail_line(path: Path) -> str | None:
-    """The last non-empty line, read by seeking backward from EOF.
+def _tail_line(path: Path) -> tuple[str | None, bool]:
+    """The last non-empty line and whether the file ends with a newline.
 
     `append()` needs the previous row's hash, not the file. Reading the whole
     thing per write is O(n) per append and O(n^2) over a run: at a thousand
     rows that was 145 KB read per write.
+
+    The terminator is reported alongside because the bytes are already in hand.
+    A file whose final newline is missing -- a partial write, an editor, a
+    text-mode copy -- is still perfectly readable, so it is not corruption; but
+    appending to it in `ab` mode without a separator *creates* corruption, and
+    the caller can only avoid that if it is told.
     """
     if not path.is_file():
-        return None
+        return None, True
     size = path.stat().st_size
     if size == 0:
-        return None
+        return None, True
     window = _TAIL_WINDOW
     with path.open("rb") as handle:
         while True:
             offset = max(0, size - window)
             handle.seek(offset)
-            chunk = handle.read().rstrip(b"\r\n")
+            raw = handle.read()
+            terminated = raw.endswith(b"\n")
+            chunk = raw.rstrip(b"\r\n")
             if not chunk:
-                return None
+                return None, terminated
             index = chunk.rfind(b"\n")
             if index != -1:
-                return chunk[index + 1 :].decode("utf-8")
+                return chunk[index + 1 :].decode("utf-8"), terminated
             if offset == 0:
-                return chunk.decode("utf-8")
+                return chunk.decode("utf-8"), terminated
             window *= 2
 
 
-def _prev_hash(path: Path, size: int) -> str:
-    """The hash the next row should carry, from the hint or from the tail."""
+def _prev_hash(path: Path, size: int) -> tuple[str, bool]:
+    """The hash the next row should carry, and whether to write a separator first.
+
+    The hint short-circuits the tail read, and only ever holds a size this
+    process itself wrote -- which always ended in a newline -- so a hit implies
+    a terminated file.
+    """
     with _HINT_LOCK:
         hint = _TAIL_HINT.get(str(path))
     if hint is not None and hint[0] == size:
-        return hint[1]
+        return hint[1], False
 
-    tail = _tail_line(path)
+    tail, terminated = _tail_line(path)
     if tail is None:
-        return CHAIN_GENESIS
+        return CHAIN_GENESIS, False
     try:
         row = json.loads(tail)
     except json.JSONDecodeError as exc:
@@ -279,10 +305,16 @@ def _prev_hash(path: Path, size: int) -> str:
             f"the last line of the verdict ledger is not valid JSON ({exc.msg}); "
             f"refusing to append to a file that has been edited or truncated"
         ) from exc
+    if not isinstance(row, dict):
+        raise LedgerError(
+            f"the last line of the verdict ledger parses but is not a ledger row "
+            f"(found {type(row).__name__}); refusing to append to a file that has "
+            f"been edited"
+        )
     last = row.get("entry_hash")
     if not isinstance(last, str) or not last:
         raise LedgerError("the last row of the verdict ledger carries no hash")
-    return last
+    return last, not terminated
 
 
 def append(root: Path | str, record: dict[str, Any]) -> dict[str, Any]:
@@ -315,13 +347,20 @@ def append(root: Path | str, record: dict[str, Any]) -> dict[str, Any]:
         _lock(handle)
         try:
             size_before = path.stat().st_size
+            prev, needs_separator = _prev_hash(path, size_before)
             row: dict[str, Any] = {
                 "ts_utc": _now_utc(),
                 "record": record,
-                "prev_hash": _prev_hash(path, size_before),
+                "prev_hash": prev,
             }
             row["entry_hash"] = compute_hash(row)
             payload = json.dumps(row, ensure_ascii=True).encode("utf-8") + b"\n"
+            # One line per row is the whole file format. Without this, a ledger
+            # missing its final newline gets the next row concatenated onto the
+            # last one, destroying both -- the new verdict and a previously
+            # valid one. Restoring the separator loses neither.
+            if needs_separator:
+                payload = b"\n" + payload
             handle.write(payload)
             handle.flush()
             with _HINT_LOCK:

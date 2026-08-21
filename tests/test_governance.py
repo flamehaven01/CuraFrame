@@ -302,6 +302,100 @@ def test_read_refuses_rather_than_silently_dropping_rows(ledger_root):
         list(governance.records(ledger_root))
 
 
+def test_a_line_that_parses_but_is_not_a_row_is_reported(ledger_root):
+    """Valid JSON is not the same as a ledger row, and the difference was fatal.
+
+    `[]` parses. Every check downstream then called `.get()` on a list and got
+    an `AttributeError` -- not a `LedgerError` -- which nothing was catching:
+    `validate()` let it out, the CLI turned it into a traceback, and
+    `sink.verify()` swallowed it and returned `[]`, which the public API defines
+    as a clean ledger. Structural corruption reported as successful
+    verification is the exact failure this module exists to prevent.
+    """
+    frame = _frame()
+    for _ in range(3):
+        frame.evaluate(_passing())
+
+    path = governance.ledger_path(ledger_root)
+    lines = path.read_text(encoding="utf-8").splitlines()
+    lines[1] = "[]"
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    findings = governance.verify()
+    assert findings, "a row that is not an object must not validate clean"
+    assert "line 2" in findings[0]
+
+    with pytest.raises(governance.LedgerError):
+        governance.read(ledger_root)
+
+
+@pytest.mark.parametrize("payload", ["[]", '"a string"', "42", "null"])
+def test_no_json_scalar_passes_as_a_row(ledger_root, payload):
+    """`[]` was the reported case; nothing else that parses may pass either."""
+    _frame().evaluate(_passing())
+    governance.ledger_path(ledger_root).write_text(payload + "\n", encoding="utf-8")
+    assert governance.verify(), f"{payload} must not validate clean"
+
+
+def test_the_verify_command_reports_a_structural_break_instead_of_crashing(
+    ledger_root, capsys
+):
+    """CI runs this. A traceback exits non-zero but says nothing usable."""
+    from cura_frame.governance.__main__ import main
+
+    _frame().evaluate(_passing())
+    governance.ledger_path(ledger_root).write_text("[]\n", encoding="utf-8")
+
+    assert main(["--root", str(ledger_root), "verify"]) == 1
+    assert "line 1" in capsys.readouterr().out
+
+
+def test_verify_reports_an_unexpected_failure_rather_than_reporting_clean(
+    ledger_root, monkeypatch
+):
+    """Rule 2 covers the *recorder*, which must not break an evaluation.
+
+    `verify()` is not on that path -- it is the check itself -- so degrading to
+    silence there converts any fault into the string that means `no findings`.
+    """
+    _frame().evaluate(_passing())
+
+    def explode(*_args, **_kwargs):
+        raise RuntimeError("something nobody predicted")
+
+    monkeypatch.setattr(governance.ledger, "validate", explode)
+    findings = governance.verify(ledger_root)
+    assert findings, "a failed check must not read as a clean ledger"
+    assert "something nobody predicted" in findings[0]
+
+
+def test_a_ledger_with_no_final_newline_is_appended_to_safely(ledger_root):
+    """An editor, a partial write, or a text-mode copy can drop the last newline.
+
+    `_prev_hash` accepted that tail -- correctly, the row is intact -- and then
+    `append()` wrote the next row immediately after it in `ab` mode, putting two
+    objects on one physical line. That destroys *two* verdicts: the new one and
+    the previously valid one it was concatenated onto.
+    """
+    frame = _frame()
+    for _ in range(3):
+        frame.evaluate(_passing())
+
+    path = governance.ledger_path(ledger_root)
+    raw = path.read_bytes()
+    assert raw.endswith(b"\n")
+    path.write_bytes(raw[:-1])
+    assert governance.verify() == [], "a missing final newline is not corruption yet"
+
+    frame.evaluate(_failing())
+
+    rows = _rows(ledger_root)
+    assert len(rows) == 4, "the separator must be restored, not the row lost"
+    assert path.read_text(encoding="utf-8").count("\n") == 4
+    assert governance.verify() == []
+    assert rows[3]["prev_hash"] == rows[2]["entry_hash"]
+
+
 def test_removing_the_last_row_is_NOT_detectable(ledger_root):
     """The documented limit, asserted so nothing later claims otherwise.
 
